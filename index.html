@@ -86,7 +86,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, .btn:focus-vi
 .drop input { position: absolute; width: 1px; height: 1px; opacity: 0; }
 .drop strong { font-weight: 600; }
 .drop span { color: var(--muted); font-size: 0.875rem; overflow-wrap: anywhere; }
-.status { font-size: 0.875rem; color: var(--muted); }
+.status { font-size: 0.875rem; color: var(--muted); overflow-wrap: anywhere; }
 .status.ok { color: var(--ok); }
 .status.err { color: var(--warn-fg); }
 .row { display: flex; gap: 8px; align-items: stretch; }
@@ -100,6 +100,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, .btn:focus-vi
 .btn.primary:hover { filter: brightness(1.08); background: var(--accent); }
 .btn.icon { padding: 8px 12px; flex: none; }
 .btn.small { padding: 5px 10px; font-size: 0.8125rem; }
+.field .btn.small { justify-self: start; }
 details summary { cursor: pointer; font-weight: 500; }
 details[open] summary { margin-bottom: 12px; }
 .toko-row { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; }
@@ -120,19 +121,29 @@ textarea#out {
 <div class="wrap">
   <header>
     <h1>CS Report Harian</h1>
-    <p class="lede">Upload file Excel, pilih tanggal, lalu salin laporan ke WhatsApp.</p>
+    <p class="lede">Upload file Excel, pilih tanggal, lalu salin laporan ke WhatsApp. File dibaca di browser kamu dan tidak dikirim ke mana pun.</p>
   </header>
 
   <div class="grid">
     <section class="panel" aria-label="Sumber data">
+      <div class="field" id="odBox" hidden>
+        <span class="label">OneDrive</span>
+        <div class="row">
+          <button type="button" class="btn primary" id="odLogin" hidden>Masuk dengan Microsoft</button>
+          <button type="button" class="btn" id="odRefresh" hidden>Muat ulang dari OneDrive</button>
+        </div>
+        <div class="status" id="odStatus" role="status"></div>
+      </div>
+
       <div class="field">
         <span class="label">File Excel</span>
         <label class="drop" id="drop">
           <input type="file" id="file" accept=".xlsx,.xlsm,.xls,.csv">
-          <strong>Pilih file</strong>
+          <strong>Pilih file atau seret ke sini</strong>
           <span id="fileName">Sedang memakai data contoh dari sheet Desember.</span>
         </label>
         <div class="status" id="loadStatus" role="status"></div>
+        <button type="button" class="btn small" id="forget" hidden>Hapus file tersimpan</button>
       </div>
 
       <div class="field">
@@ -149,23 +160,6 @@ textarea#out {
         </div>
       </div>
 
-      <div class="field">
-        <label for="nama">Nama di judul laporan</label>
-        <input type="text" id="nama" autocomplete="off">
-      </div>
-
-      <details>
-        <summary>Pengaturan toko dan produk</summary>
-        <div id="tokoList"></div>
-        <div class="row" style="margin-bottom:12px">
-          <button type="button" class="btn small" id="addToko">Tambah toko</button>
-        </div>
-        <div class="field">
-          <label for="defProd">Produk bila kolom Nama Produk kosong</label>
-          <input type="text" id="defProd" autocomplete="off">
-        </div>
-        <p class="hint" style="margin-top:8px">Nama toko harus sama dengan isi kolom TOKO. Produk dipisah koma. Produk lain yang muncul di kolom Nama Produk ikut ditambahkan otomatis.</p>
-      </details>
     </section>
 
     <section class="panel" aria-label="Hasil laporan">
@@ -180,18 +174,19 @@ textarea#out {
         <span class="status" id="copyMsg" role="status"></span>
       </div>
       <ul class="warnings" id="warnings" hidden></ul>
-      <p class="hint">Teks di atas bisa diedit dulu sebelum disalin. Mengganti tanggal atau pengaturan akan menyusun ulang teks.</p>
+      <p class="hint">Teks di atas bisa diedit dulu sebelum disalin. Mengganti tanggal akan menyusun ulang teks.</p>
     </section>
   </div>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@2.38.3/lib/msal-browser.min.js"></script>
 <script>
 /*CORE_START*/
 const MONTHS_ID = ['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'];
 const MON_EN = {jan:1,feb:2,mar:3,apr:4,may:5,mei:5,jun:6,jul:7,aug:8,agu:8,agt:8,sep:9,oct:10,okt:10,nov:11,dec:12,des:12};
 const ALIAS = { coffiy: ['coffie','coffy'] };
-const BASE_PRODUCTS = ['DVN','Sglow','Novia','Blz','Coffiy'];
+const BASE_PRODUCTS = ['DVN','Sglow','Novia','Blz','Erojan','Coffiy'];
 
 function norm(s){ return String(s == null ? '' : s).trim().toLowerCase().replace(/\s+/g,' '); }
 function cap(s){ s = String(s||'').trim(); return s ? s.charAt(0).toUpperCase() + s.slice(1) : s; }
@@ -390,6 +385,8 @@ const SAMPLE = [
   [2,7,'O',1,'','ikaglowskin']
 ].map((a,i) => ({row: i + 6, d: {y:2026, m:12, d:a[0]}, type:a[2], box:a[3], produk:a[4], toko:a[5]}));
 
+/* Pengaturan tetap. Untuk mengubah nama di judul, daftar toko, atau produk, edit bagian ini.
+   label = isi kolom TOKO di Excel. defaultProd = produk yang dipakai kalau kolom Nama Produk kosong. */
 const DEFAULT_CFG = {
   nama: 'Dhea',
   defaultProd: 'DVN',
@@ -401,20 +398,30 @@ const DEFAULT_CFG = {
 
 const $ = id => document.getElementById(id);
 const els = {file:$('file'), drop:$('drop'), fileName:$('fileName'), loadStatus:$('loadStatus'), sheet:$('sheet'), date:$('date'),
-  prev:$('prev'), next:$('next'), nama:$('nama'), tokoList:$('tokoList'), addToko:$('addToko'), defProd:$('defProd'),
-  out:$('out'), copy:$('copy'), wa:$('wa'), copyMsg:$('copyMsg'), warnings:$('warnings'), badge:$('badge')};
+  prev:$('prev'), next:$('next'),   forget:$('forget'), out:$('out'), copy:$('copy'), wa:$('wa'), copyMsg:$('copyMsg'), warnings:$('warnings'), badge:$('badge')};
 
-let CFG = loadCfg();
+/* Sambungan OneDrive (akun Microsoft pribadi). Isi clientId dari Azure dan filePath dari lokasi file di OneDrive.
+   Contoh filePath: '/dhea.xlsx' (langsung di OneDrive) atau '/Documents/dhea.xlsx' (di dalam folder).
+   Kosongkan clientId kalau mau mematikan fitur ini dan hanya memakai upload manual. */
+const ONEDRIVE = { clientId: '', filePath: '/dhea.xlsx' };
+
+const CFG = DEFAULT_CFG;
 let sheets = [{name: 'Contoh data', records: SAMPLE, sample: true}];
 
-function loadCfg(){
-  try {
-    const s = localStorage.getItem('csreport.cfg');
-    if (s){ const c = JSON.parse(s); if (c && Array.isArray(c.tokos)) return Object.assign({}, DEFAULT_CFG, c); }
-  } catch(e) {}
-  return JSON.parse(JSON.stringify(DEFAULT_CFG));
+
+/* Data Excel yang sudah diupload disimpan di browser ini (hanya tanggal, O/F/R, box, produk, toko; tanpa nama atau nomor HP pelanggan). */
+let fileLabel = '';
+function saveData(){
+  try { localStorage.setItem('csreport.data', JSON.stringify({fileLabel, sheets})); return true; } catch(e) { return false; }
 }
-function saveCfg(){ try { localStorage.setItem('csreport.cfg', JSON.stringify(CFG)); } catch(e) {} }
+function loadSaved(){
+  try {
+    const s = JSON.parse(localStorage.getItem('csreport.data') || 'null');
+    if (s && Array.isArray(s.sheets) && s.sheets.length) return s;
+  } catch(e) {}
+  return null;
+}
+function clearSaved(){ try { localStorage.removeItem('csreport.data'); } catch(e) {} }
 
 function toISO(d){ return d.y + '-' + pad(d.m) + '-' + pad(d.d); }
 function fromISO(s){ const m = String(s).match(/^(\d{4})-(\d{2})-(\d{2})$/); return m ? {y:+m[1], m:+m[2], d:+m[3]} : null; }
@@ -450,33 +457,48 @@ function pickDefaultSheet(){
 
 function setStatus(msg, kind){ els.loadStatus.textContent = msg; els.loadStatus.className = 'status' + (kind ? ' ' + kind : ''); }
 
+function applyWorkbook(buf, label, persist, keep){
+  if (typeof XLSX === 'undefined'){ setStatus('Pembaca Excel belum termuat. Muat ulang halaman lalu coba lagi.', 'err'); return null; }
+  try {
+    const wb = XLSX.read(new Uint8Array(buf), {type: 'array'});
+    const found = [];
+    wb.SheetNames.forEach(name => {
+      const rows = XLSX.utils.sheet_to_json(wb.Sheets[name], {header: 1, raw: true, defval: null});
+      const L = findLayout(rows);
+      if (L) found.push({name, records: extractRecords(rows, L)});
+    });
+    if (!found.length){
+      setStatus('Kolom Tanggal, O/F/R, Box, dan TOKO tidak ditemukan di sheet mana pun. Pastikan judul kolomnya persis seperti itu.', 'err');
+      return null;
+    }
+    const prevSheet = keep && sheets[+els.sheet.value] ? sheets[+els.sheet.value].name : null;
+    const prevDate = keep ? els.date.value : '';
+    sheets = found;
+    fileLabel = label;
+    const stored = persist ? saveData() : false;
+    els.fileName.textContent = label + (stored ? ' (tersimpan di browser ini)' : '');
+    els.forget.hidden = !stored;
+    let idx = prevSheet ? found.findIndex(s => s.name === prevSheet) : -1;
+    const kept = idx >= 0 && !!prevDate;
+    if (idx < 0) idx = pickDefaultSheet();
+    fillSheetSelect(idx);
+    els.date.value = kept ? prevDate : toISO(defaultDate(currentSheet().records));
+    render();
+    return {stored, sheetCount: found.length, totalSheets: wb.SheetNames.length};
+  } catch(e) {
+    setStatus('File tidak bisa dibaca sebagai Excel. Pastikan formatnya .xlsx.', 'err');
+    return null;
+  }
+}
+
 function handleFile(file){
   if (!file) return;
-  if (typeof XLSX === 'undefined'){ setStatus('Pembaca Excel belum termuat. Muat ulang halaman lalu coba lagi.', 'err'); return; }
   const fr = new FileReader();
   fr.onerror = () => setStatus('File tidak bisa dibaca. Coba pilih ulang.', 'err');
   fr.onload = () => {
-    try {
-      const wb = XLSX.read(new Uint8Array(fr.result), {type: 'array'});
-      const found = [];
-      wb.SheetNames.forEach(name => {
-        const rows = XLSX.utils.sheet_to_json(wb.Sheets[name], {header: 1, raw: true, defval: null});
-        const L = findLayout(rows);
-        if (L) found.push({name, records: extractRecords(rows, L)});
-      });
-      if (!found.length){
-        setStatus('Kolom Tanggal, O/F/R, Box, dan TOKO tidak ditemukan di sheet mana pun. Pastikan judul kolomnya persis seperti itu.', 'err');
-        return;
-      }
-      sheets = found;
-      els.fileName.textContent = file.name;
-      fillSheetSelect(pickDefaultSheet());
-      els.date.value = toISO(defaultDate(currentSheet().records));
-      setStatus(found.length + ' sheet terbaca dari ' + wb.SheetNames.length + ' sheet di file.', 'ok');
-      render();
-    } catch(e) {
-      setStatus('File tidak bisa dibaca sebagai Excel. Pastikan formatnya .xlsx.', 'err');
-    }
+    const info = applyWorkbook(fr.result, file.name, true, false);
+    if (!info) return;
+    setStatus(info.sheetCount + ' sheet terbaca dari ' + info.totalSheets + ' sheet di file.' + (info.stored ? ' Data tetap ada walau halaman di-refresh.' : ' Data tidak bisa disimpan di browser ini, jadi perlu upload ulang setelah refresh.'), info.stored ? 'ok' : 'err');
   };
   fr.readAsArrayBuffer(file);
 }
@@ -492,29 +514,18 @@ function render(){
   autosize();
   els.wa.href = 'https://wa.me/?text=' + encodeURIComponent(res.text);
   els.badge.textContent = (sh.sample ? 'Data contoh · ' : '') + res.counts.today + ' transaksi hari ini';
+  const warns = res.warnings.slice();
+  const inMonth = sh.records.filter(r => r.d.y === d.y && r.d.m === d.m);
+  if (!inMonth.length){
+    warns.unshift('Sheet ini tidak punya baris untuk bulan ' + MONTHS_ID[d.m - 1] + ' ' + d.y + '. Coba pilih sheet lain atau ganti tanggal.');
+  } else if (!res.counts.today){
+    const days = inMonth.map(r => r.d.d);
+    warns.unshift('Belum ada transaksi di tanggal ' + d.d + '. Data di sheet ini ada dari tanggal ' + Math.min.apply(null, days) + ' sampai ' + Math.max.apply(null, days) + ' ' + MONTHS_ID[d.m - 1] + ', jadi angka Bulan Ini tidak berubah.');
+  }
   els.warnings.innerHTML = '';
-  res.warnings.forEach(w => { const li = document.createElement('li'); li.textContent = w; els.warnings.appendChild(li); });
-  els.warnings.hidden = res.warnings.length === 0;
+  warns.forEach(w => { const li = document.createElement('li'); li.textContent = w; els.warnings.appendChild(li); });
+  els.warnings.hidden = warns.length === 0;
   els.copyMsg.textContent = '';
-}
-
-function renderSettings(){
-  els.nama.value = CFG.nama || '';
-  els.defProd.value = CFG.defaultProd || '';
-  els.tokoList.innerHTML = '';
-  CFG.tokos.forEach((t, i) => {
-    const box = document.createElement('div'); box.className = 'toko-row';
-    const r1 = document.createElement('div'); r1.className = 'row';
-    const n = document.createElement('input'); n.type = 'text'; n.id = 'tokoName' + i; n.value = t.label; n.setAttribute('aria-label', 'Nama toko'); n.placeholder = 'Nama toko';
-    const del = document.createElement('button'); del.type = 'button'; del.className = 'btn small'; del.textContent = 'Hapus';
-    r1.appendChild(n); r1.appendChild(del);
-    const p = document.createElement('input'); p.type = 'text'; p.id = 'tokoProd' + i; p.value = (t.products || []).join(', '); p.setAttribute('aria-label', 'Produk untuk ' + (t.label || 'toko')); p.placeholder = 'DVN, Sglow, Novia';
-    box.appendChild(r1); box.appendChild(p);
-    n.addEventListener('input', () => { CFG.tokos[i].label = n.value; saveCfg(); render(); });
-    p.addEventListener('input', () => { CFG.tokos[i].products = p.value.split(',').map(x => x.trim()).filter(Boolean); saveCfg(); render(); });
-    del.addEventListener('click', () => { CFG.tokos.splice(i, 1); saveCfg(); renderSettings(); render(); });
-    els.tokoList.appendChild(box);
-  });
 }
 
 async function copyText(){
@@ -538,13 +549,99 @@ els.sheet.addEventListener('change', () => { els.date.value = toISO(defaultDate(
 els.date.addEventListener('change', render);
 els.prev.addEventListener('click', () => { const d = fromISO(els.date.value) || todayParts(); els.date.value = toISO(shiftDay(d, -1)); render(); });
 els.next.addEventListener('click', () => { const d = fromISO(els.date.value) || todayParts(); els.date.value = toISO(shiftDay(d, 1)); render(); });
-els.nama.addEventListener('input', () => { CFG.nama = els.nama.value; saveCfg(); render(); });
-els.defProd.addEventListener('input', () => { CFG.defaultProd = els.defProd.value; saveCfg(); render(); });
-els.addToko.addEventListener('click', () => { CFG.tokos.push({label: '', products: []}); saveCfg(); renderSettings(); render(); const last = $('tokoName' + (CFG.tokos.length - 1)); if (last) last.focus(); });
 els.copy.addEventListener('click', copyText);
 
-fillSheetSelect(0);
-els.date.value = toISO(defaultDate(sheets[0].records));
-renderSettings();
+els.forget.addEventListener('click', () => {
+  clearSaved();
+  sheets = [{name: 'Contoh data', records: SAMPLE, sample: true}];
+  fileLabel = '';
+  els.fileName.textContent = 'Sedang memakai data contoh dari sheet Desember.';
+  els.forget.hidden = true;
+  setStatus('File tersimpan sudah dihapus. Upload file Excel lagi untuk memakai datamu.', '');
+  fillSheetSelect(0);
+  els.date.value = toISO(defaultDate(sheets[0].records));
+  render();
+});
+
+/* ---------- OneDrive ---------- */
+const OD_SCOPES = ['Files.Read'];
+let msalApp = null;
+function odStatus(msg, kind){ const e = $('odStatus'); e.textContent = msg; e.className = 'status' + (kind ? ' ' + kind : ''); }
+function odRedirectUri(){ return location.origin + location.pathname.replace(/index\.html$/, ''); }
+
+async function odToken(){
+  const account = msalApp.getActiveAccount() || msalApp.getAllAccounts()[0];
+  try {
+    const r = await msalApp.acquireTokenSilent({scopes: OD_SCOPES, account});
+    return r.accessToken;
+  } catch(e) {
+    await msalApp.acquireTokenRedirect({scopes: OD_SCOPES, account});
+    return null;
+  }
+}
+
+async function odLoad(){
+  odStatus('Mengambil file dari OneDrive...', '');
+  try {
+    const tok = await odToken();
+    if (!tok) return;
+    const path = ONEDRIVE.filePath.charAt(0) === '/' ? ONEDRIVE.filePath : '/' + ONEDRIVE.filePath;
+    const enc = path.split('/').map(encodeURIComponent).join('/');
+    const res = await fetch('https://graph.microsoft.com/v1.0/me/drive/root:' + enc + ':/content', {headers: {Authorization: 'Bearer ' + tok}});
+    if (res.status === 404){ odStatus('File tidak ditemukan di OneDrive: ' + path + '. Cek nilai filePath di kode.', 'err'); return; }
+    if (!res.ok){ odStatus('OneDrive menolak permintaan (kode ' + res.status + '). Coba keluar lalu masuk lagi.', 'err'); return; }
+    const buf = await res.arrayBuffer();
+    const info = applyWorkbook(buf, 'OneDrive: ' + path, false, true);
+    if (info){
+      const jam = new Date().toLocaleTimeString('id-ID', {hour: '2-digit', minute: '2-digit'});
+      odStatus('Terhubung. Data diambil pukul ' + jam + ' dari ' + path + '.', 'ok');
+      setStatus('', '');
+    }
+  } catch(e) {
+    odStatus('Tidak bisa mengambil file: ' + (e && e.message ? e.message : e), 'err');
+  }
+}
+
+async function odInit(){
+  if (!ONEDRIVE.clientId) return;
+  $('odBox').hidden = false;
+  if (typeof msal === 'undefined'){ odStatus('Pustaka login Microsoft belum termuat. Muat ulang halaman.', 'err'); return; }
+  msalApp = new msal.PublicClientApplication({
+    auth: {clientId: ONEDRIVE.clientId, authority: 'https://login.microsoftonline.com/consumers', redirectUri: odRedirectUri()},
+    cache: {cacheLocation: 'localStorage'}
+  });
+  try {
+    if (typeof msalApp.initialize === 'function') await msalApp.initialize();
+    await msalApp.handleRedirectPromise();
+  } catch(e) {
+    odStatus('Login gagal: ' + (e && (e.errorMessage || e.message) ? (e.errorMessage || e.message) : e), 'err');
+  }
+  const accts = msalApp.getAllAccounts();
+  $('odLogin').hidden = accts.length > 0;
+  $('odRefresh').hidden = accts.length === 0;
+  if (accts.length){ msalApp.setActiveAccount(accts[0]); await odLoad(); }
+  else odStatus('Belum masuk. Ketuk Masuk dengan Microsoft. Alamat login halaman ini: ' + odRedirectUri(), '');
+}
+$('odLogin').addEventListener('click', async () => {
+  if (!msalApp){ odStatus('Login belum siap. Muat ulang halaman.', 'err'); return; }
+  odStatus('Membuka halaman login Microsoft...', '');
+  try { await msalApp.loginRedirect({scopes: OD_SCOPES}); }
+  catch(e) { odStatus('Login tidak bisa dibuka: ' + (e.errorCode || '') + ' ' + (e.errorMessage || e.message || e) + ' | Alamat halaman: ' + odRedirectUri(), 'err'); }
+});
+$('odRefresh').addEventListener('click', odLoad);
+
+const savedData = loadSaved();
+if (savedData){
+  sheets = savedData.sheets;
+  fileLabel = savedData.fileLabel || 'File tersimpan';
+  els.fileName.textContent = fileLabel + ' (tersimpan di browser ini)';
+  els.forget.hidden = false;
+  setStatus('Memakai file yang tersimpan. Upload file baru kalau Excel kamu sudah berubah.', 'ok');
+  fillSheetSelect(pickDefaultSheet());
+} else {
+  fillSheetSelect(0);
+}
+els.date.value = toISO(defaultDate(currentSheet().records));
 render();
+odInit();
 </script>
