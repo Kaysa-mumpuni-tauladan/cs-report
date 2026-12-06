@@ -53,6 +53,7 @@
   color-scheme: dark;
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body {
   background: var(--bg);
   color: var(--fg);
@@ -121,18 +122,20 @@ textarea#out {
 <div class="wrap">
   <header>
     <h1>CS Report Harian</h1>
-    <p class="lede">Upload file Excel, pilih tanggal, lalu salin laporan ke WhatsApp. File dibaca di browser kamu dan tidak dikirim ke mana pun.</p>
+    <p class="lede">Pilih file Excel (sekali saja), pilih tanggal, lalu salin laporan ke WhatsApp. File dibaca di browser kamu dan tidak dikirim ke mana pun.</p>
   </header>
 
   <div class="grid">
     <section class="panel" aria-label="Sumber data">
       <div class="field" id="odBox" hidden>
-        <span class="label">OneDrive</span>
+        <span class="label">File di laptop (OneDrive)</span>
         <div class="row">
-          <button type="button" class="btn primary" id="odLogin" hidden>Masuk dengan Microsoft</button>
-          <button type="button" class="btn" id="odRefresh" hidden>Muat ulang dari OneDrive</button>
+          <button type="button" class="btn primary" id="lnPick">Pilih file Excel di laptop</button>
+          <button type="button" class="btn" id="lnRefresh" hidden>Muat ulang</button>
         </div>
         <div class="status" id="odStatus" role="status"></div>
+        <button type="button" class="btn small" id="lnForget" hidden>Lepas file ini</button>
+        <p class="hint">Pilih file Excel dari folder OneDrive di laptop. Cukup sekali; setelah itu data selalu dibaca dari file terbaru. Hanya untuk Chrome atau Edge di laptop.</p>
       </div>
 
       <div class="field">
@@ -180,7 +183,6 @@ textarea#out {
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/@azure/msal-browser@2.38.3/lib/msal-browser.min.js"></script>
 <script>
 /*CORE_START*/
 const MONTHS_ID = ['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'];
@@ -403,7 +405,7 @@ const els = {file:$('file'), drop:$('drop'), fileName:$('fileName'), loadStatus:
 /* Sambungan OneDrive (akun Microsoft pribadi). Isi clientId dari Azure dan filePath dari lokasi file di OneDrive.
    Contoh filePath: '/dhea.xlsx' (langsung di OneDrive) atau '/Documents/dhea.xlsx' (di dalam folder).
    Kosongkan clientId kalau mau mematikan fitur ini dan hanya memakai upload manual. */
-const ONEDRIVE = { clientId: '', filePath: '/dhea.xlsx' };
+/* (Tidak dipakai lagi: Azure/Microsoft login sudah diganti pembacaan file lokal.) */
 
 const CFG = DEFAULT_CFG;
 let sheets = [{name: 'Contoh data', records: SAMPLE, sample: true}];
@@ -563,72 +565,91 @@ els.forget.addEventListener('click', () => {
   render();
 });
 
-/* ---------- OneDrive ---------- */
-const OD_SCOPES = ['Files.Read'];
-let msalApp = null;
+/* ---------- File lokal (folder OneDrive di laptop) ---------- */
+/* Memakai File System Access API (Chrome/Edge di laptop). Handle file disimpan di IndexedDB,
+   jadi tiap halaman dibuka, file dibaca ulang dari disk tanpa login dan tanpa upload. */
+const LN = { handle: null };
 function odStatus(msg, kind){ const e = $('odStatus'); e.textContent = msg; e.className = 'status' + (kind ? ' ' + kind : ''); }
-function odRedirectUri(){ return location.origin + location.pathname.replace(/index\.html$/, ''); }
 
-async function odToken(){
-  const account = msalApp.getActiveAccount() || msalApp.getAllAccounts()[0];
-  try {
-    const r = await msalApp.acquireTokenSilent({scopes: OD_SCOPES, account});
-    return r.accessToken;
-  } catch(e) {
-    await msalApp.acquireTokenRedirect({scopes: OD_SCOPES, account});
-    return null;
-  }
+function idb(){
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('csreport', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('kv');
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
 }
+async function idbGet(k){ const db = await idb(); return new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); }
+async function idbSet(k, v){ const db = await idb(); return new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); }
+async function idbDel(k){ const db = await idb(); return new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').delete(k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); }
 
-async function odLoad(){
-  odStatus('Mengambil file dari OneDrive...', '');
+async function lnRead(askPermission){
+  const h = LN.handle;
+  if (!h) return false;
   try {
-    const tok = await odToken();
-    if (!tok) return;
-    const path = ONEDRIVE.filePath.charAt(0) === '/' ? ONEDRIVE.filePath : '/' + ONEDRIVE.filePath;
-    const enc = path.split('/').map(encodeURIComponent).join('/');
-    const res = await fetch('https://graph.microsoft.com/v1.0/me/drive/root:' + enc + ':/content', {headers: {Authorization: 'Bearer ' + tok}});
-    if (res.status === 404){ odStatus('File tidak ditemukan di OneDrive: ' + path + '. Cek nilai filePath di kode.', 'err'); return; }
-    if (!res.ok){ odStatus('OneDrive menolak permintaan (kode ' + res.status + '). Coba keluar lalu masuk lagi.', 'err'); return; }
-    const buf = await res.arrayBuffer();
-    const info = applyWorkbook(buf, 'OneDrive: ' + path, false, true);
+    let perm = await h.queryPermission({mode: 'read'});
+    if (perm !== 'granted'){
+      if (!askPermission){ odStatus('File ' + h.name + ' sudah dipilih. Ketuk Muat ulang untuk izinkan membaca lagi.', ''); return false; }
+      perm = await h.requestPermission({mode: 'read'});
+    }
+    if (perm !== 'granted'){ odStatus('Izin membaca file ditolak. Ketuk Muat ulang lalu pilih Izinkan.', 'err'); return false; }
+    const f = await h.getFile();
+    const buf = await f.arrayBuffer();
+    const info = applyWorkbook(buf, 'Laptop: ' + h.name, false, true);
     if (info){
       const jam = new Date().toLocaleTimeString('id-ID', {hour: '2-digit', minute: '2-digit'});
-      odStatus('Terhubung. Data diambil pukul ' + jam + ' dari ' + path + '.', 'ok');
+      odStatus('Terhubung. ' + h.name + ' dibaca pukul ' + jam + ' (terakhir diubah ' + new Date(f.lastModified).toLocaleString('id-ID', {day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit'}) + ').', 'ok');
       setStatus('', '');
+      return true;
     }
   } catch(e) {
-    odStatus('Tidak bisa mengambil file: ' + (e && e.message ? e.message : e), 'err');
+    odStatus('File tidak bisa dibaca: ' + (e && e.message ? e.message : e) + '. Kalau file dipindah atau dihapus, pilih ulang.', 'err');
+  }
+  return false;
+}
+
+async function lnPick(){
+  try {
+    const [h] = await window.showOpenFilePicker({
+      types: [{description: 'File Excel', accept: {'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx', '.xlsm'], 'application/vnd.ms-excel': ['.xls'], 'text/csv': ['.csv']}}],
+      multiple: false
+    });
+    LN.handle = h;
+    try { await idbSet('handle', h); } catch(e) {}
+    $('lnRefresh').hidden = false; $('lnForget').hidden = false;
+    $('lnPick').textContent = 'Ganti file';
+    await lnRead(true);
+  } catch(e) {
+    if (e && e.name === 'AbortError') return;
+    odStatus('Tidak bisa membuka pemilih file: ' + (e && e.message ? e.message : e) + '. Kalau halaman ini dibuka di dalam frame, buka langsung di tab sendiri.', 'err');
   }
 }
 
 async function odInit(){
-  if (!ONEDRIVE.clientId) return;
-  $('odBox').hidden = false;
-  if (typeof msal === 'undefined'){ odStatus('Pustaka login Microsoft belum termuat. Muat ulang halaman.', 'err'); return; }
-  msalApp = new msal.PublicClientApplication({
-    auth: {clientId: ONEDRIVE.clientId, authority: 'https://login.microsoftonline.com/consumers', redirectUri: odRedirectUri()},
-    cache: {cacheLocation: 'localStorage'}
-  });
-  try {
-    if (typeof msalApp.initialize === 'function') await msalApp.initialize();
-    await msalApp.handleRedirectPromise();
-  } catch(e) {
-    odStatus('Login gagal: ' + (e && (e.errorMessage || e.message) ? (e.errorMessage || e.message) : e), 'err');
+  /* Di HP/tablet atau browser tanpa dukungan, kotak ini disembunyikan; tinggal satu pilihan: File Excel di bawah. */
+  if (!window.showOpenFilePicker || window.matchMedia('(pointer: coarse)').matches){
+    $('odBox').hidden = true;
+    return;
   }
-  const accts = msalApp.getAllAccounts();
-  $('odLogin').hidden = accts.length > 0;
-  $('odRefresh').hidden = accts.length === 0;
-  if (accts.length){ msalApp.setActiveAccount(accts[0]); await odLoad(); }
-  else odStatus('Belum masuk. Ketuk Masuk dengan Microsoft. Alamat login halaman ini: ' + odRedirectUri(), '');
+  $('odBox').hidden = false;
+  try { LN.handle = await idbGet('handle') || null; } catch(e) { LN.handle = null; }
+  if (LN.handle){
+    $('lnRefresh').hidden = false; $('lnForget').hidden = false;
+    $('lnPick').textContent = 'Ganti file';
+    const ok = await lnRead(false);
+    if (!ok && !$('odStatus').textContent) odStatus('File ' + LN.handle.name + ' sudah dipilih. Ketuk Muat ulang.', '');
+  } else {
+    odStatus('Belum ada file dipilih.', '');
+  }
 }
-$('odLogin').addEventListener('click', async () => {
-  if (!msalApp){ odStatus('Login belum siap. Muat ulang halaman.', 'err'); return; }
-  odStatus('Membuka halaman login Microsoft...', '');
-  try { await msalApp.loginRedirect({scopes: OD_SCOPES}); }
-  catch(e) { odStatus('Login tidak bisa dibuka: ' + (e.errorCode || '') + ' ' + (e.errorMessage || e.message || e) + ' | Alamat halaman: ' + odRedirectUri(), 'err'); }
+$('lnPick').addEventListener('click', lnPick);
+$('lnRefresh').addEventListener('click', () => lnRead(true));
+$('lnForget').addEventListener('click', async () => {
+  LN.handle = null;
+  try { await idbDel('handle'); } catch(e) {}
+  $('lnRefresh').hidden = true; $('lnForget').hidden = true; $('lnPick').textContent = 'Pilih file Excel di laptop';
+  odStatus('File dilepas.', '');
 });
-$('odRefresh').addEventListener('click', odLoad);
 
 const savedData = loadSaved();
 if (savedData){
