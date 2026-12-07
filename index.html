@@ -87,7 +87,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, .btn:focus-vi
 .drop input { position: absolute; width: 1px; height: 1px; opacity: 0; }
 .drop strong { font-weight: 600; }
 .drop span { color: var(--muted); font-size: 0.875rem; overflow-wrap: anywhere; }
-.status { font-size: 0.875rem; color: var(--muted); overflow-wrap: anywhere; }
+.status { font-size: 0.875rem; color: var(--muted); }
 .status.ok { color: var(--ok); }
 .status.err { color: var(--warn-fg); }
 .row { display: flex; gap: 8px; align-items: stretch; }
@@ -122,20 +122,18 @@ textarea#out {
 <div class="wrap">
   <header>
     <h1>CS Report Harian</h1>
-    <p class="lede">Pilih file Excel (sekali saja), pilih tanggal, lalu salin laporan ke WhatsApp. File dibaca di browser kamu dan tidak dikirim ke mana pun.</p>
+    <p class="lede">Upload file Excel, pilih tanggal, lalu salin laporan ke WhatsApp. File dibaca di browser kamu dan tidak dikirim ke mana pun.</p>
   </header>
 
   <div class="grid">
     <section class="panel" aria-label="Sumber data">
-      <div class="field" id="odBox" hidden>
-        <span class="label">File di laptop (OneDrive)</span>
+      <div class="field" id="lkBox" hidden>
+        <span class="label">Sambung ke file Excel di laptop</span>
         <div class="row">
-          <button type="button" class="btn primary" id="lnPick">Pilih file Excel di laptop</button>
-          <button type="button" class="btn" id="lnRefresh" hidden>Muat ulang</button>
+          <button type="button" class="btn primary" id="lkPick">Pilih file Excel</button>
+          <button type="button" class="btn" id="lkRefresh" hidden>Muat ulang file</button>
         </div>
-        <div class="status" id="odStatus" role="status"></div>
-        <button type="button" class="btn small" id="lnForget" hidden>Lepas file ini</button>
-        <p class="hint">Pilih file Excel dari folder OneDrive di laptop. Cukup sekali; setelah itu data selalu dibaca dari file terbaru. Hanya untuk Chrome atau Edge di laptop.</p>
+        <div class="status" id="lkStatus" role="status"></div>
       </div>
 
       <div class="field">
@@ -143,7 +141,7 @@ textarea#out {
         <label class="drop" id="drop">
           <input type="file" id="file" accept=".xlsx,.xlsm,.xls,.csv">
           <strong>Pilih file atau seret ke sini</strong>
-          <span id="fileName">Belum ada file dipilih.</span>
+          <span id="fileName">Belum ada file.</span>
         </label>
         <div class="status" id="loadStatus" role="status"></div>
         <button type="button" class="btn small" id="forget" hidden>Hapus file tersimpan</button>
@@ -188,6 +186,7 @@ textarea#out {
 const MONTHS_ID = ['Januari','Februari','Maret','April','Mei','Juni','Juli','Agustus','September','Oktober','November','Desember'];
 const MON_EN = {jan:1,feb:2,mar:3,apr:4,may:5,mei:5,jun:6,jul:7,aug:8,agu:8,agt:8,sep:9,oct:10,okt:10,nov:11,dec:12,des:12};
 const ALIAS = { coffiy: ['coffie','coffy'] };
+const MIN_DAILY_BOX = 7; /* tanggal dengan total box (semua toko) minimal segini ikut ditulis di bagian bawah laporan */
 const BASE_PRODUCTS = ['DVN','Sglow','Novia','Blz','Erojan','Coffiy'];
 
 function norm(s){ return String(s == null ? '' : s).trim().toLowerCase().replace(/\s+/g,' '); }
@@ -367,13 +366,23 @@ function buildReport(records, cfg, date){
     L.push('_______________________________');
     L.push('');
   });
+  const perDay = {};
+  mtd.forEach(r => {
+    const pr = splitProducts(r.produk, r.box, known, cfg.defaultProd);
+    const n = Object.keys(pr).reduce((a,k) => a + pr[k], 0);
+    perDay[r.d.d] = (perDay[r.d.d] || 0) + n;
+  });
+  const busy = Object.keys(perDay).map(Number).filter(d => perDay[d] >= MIN_DAILY_BOX).sort((a,b) => a - b);
+  if (busy.length){
+    busy.forEach(d => L.push('* tgl ' + d + ': ' + fmt(perDay[d]) + ' box'));
+    L.push('');
+  }
   if (unknown.size) warnings.push('Produk di luar daftar pengaturan ikut ditampilkan: ' + [...unknown].join(', ') + '. Cek ejaannya di kolom Nama Produk.');
   return {text: L.join('\n').replace(/\n+$/,'') + '\n', warnings, counts: {today: today.length, month: mtd.length}};
 }
 /*CORE_END*/
 
-/* Tanpa file, halaman dibiarkan kosong. */
-const EMPTY = () => [{name: 'Belum ada file', records: [], empty: true}];
+const EMPTY_SHEETS = () => [{name: '(belum ada file)', records: [], empty: true}];
 
 /* Pengaturan tetap. Untuk mengubah nama di judul, daftar toko, atau produk, edit bagian ini.
    label = isi kolom TOKO di Excel. defaultProd = produk yang dipakai kalau kolom Nama Produk kosong. */
@@ -390,13 +399,8 @@ const $ = id => document.getElementById(id);
 const els = {file:$('file'), drop:$('drop'), fileName:$('fileName'), loadStatus:$('loadStatus'), sheet:$('sheet'), date:$('date'),
   prev:$('prev'), next:$('next'),   forget:$('forget'), out:$('out'), copy:$('copy'), wa:$('wa'), copyMsg:$('copyMsg'), warnings:$('warnings'), badge:$('badge')};
 
-/* Sambungan OneDrive (akun Microsoft pribadi). Isi clientId dari Azure dan filePath dari lokasi file di OneDrive.
-   Contoh filePath: '/dhea.xlsx' (langsung di OneDrive) atau '/Documents/dhea.xlsx' (di dalam folder).
-   Kosongkan clientId kalau mau mematikan fitur ini dan hanya memakai upload manual. */
-/* (Tidak dipakai lagi: Azure/Microsoft login sudah diganti pembacaan file lokal.) */
-
 const CFG = DEFAULT_CFG;
-let sheets = EMPTY();
+let sheets = EMPTY_SHEETS();
 
 
 /* Data Excel yang sudah diupload disimpan di browser ini (hanya tanggal, O/F/R, box, produk, toko; tanpa nama atau nomor HP pelanggan). */
@@ -433,7 +437,7 @@ function fillSheetSelect(selected){
   els.sheet.innerHTML = '';
   sheets.forEach((s,i) => {
     const o = document.createElement('option');
-    o.value = i; o.textContent = s.empty ? s.name : s.name + ' (' + s.records.length + ' baris)';
+    o.value = i; o.textContent = s.name + ' (' + s.records.length + ' baris)';
     els.sheet.appendChild(o);
   });
   els.sheet.value = String(selected);
@@ -498,16 +502,17 @@ function autosize(){ els.out.style.height = 'auto'; els.out.style.height = Math.
 function render(){
   const d = fromISO(els.date.value);
   const sh = currentSheet();
+  if (!d){ els.out.value = ''; els.badge.textContent = ''; return; }
   if (sh.empty){
     els.out.value = '';
-    els.out.placeholder = 'Pilih file Excel dulu. Laporan akan muncul di sini.';
-    els.badge.textContent = 'Belum ada file';
+    els.out.placeholder = 'Laporan akan muncul di sini setelah file Excel dipilih.';
     els.wa.href = 'https://wa.me/';
+    els.badge.textContent = 'Belum ada data';
     els.warnings.hidden = true; els.warnings.innerHTML = '';
     els.copyMsg.textContent = '';
+    autosize();
     return;
   }
-  if (!d){ els.out.value = ''; els.badge.textContent = ''; return; }
   const res = buildReport(sh.records, CFG, d);
   els.out.value = res.text;
   autosize();
@@ -552,22 +557,18 @@ els.copy.addEventListener('click', copyText);
 
 els.forget.addEventListener('click', () => {
   clearSaved();
-  sheets = EMPTY();
+  sheets = EMPTY_SHEETS();
   fileLabel = '';
-  els.fileName.textContent = 'Belum ada file dipilih.';
+  els.fileName.textContent = 'Belum ada file.';
   els.forget.hidden = true;
-  setStatus('File tersimpan sudah dihapus. Pilih file Excel lagi untuk mulai.', '');
+  setStatus('File tersimpan sudah dihapus. Upload file Excel lagi.', '');
   fillSheetSelect(0);
   els.date.value = toISO(defaultDate(sheets[0].records));
   render();
 });
 
-/* ---------- File lokal (folder OneDrive di laptop) ---------- */
-/* Memakai File System Access API (Chrome/Edge di laptop). Handle file disimpan di IndexedDB,
-   jadi tiap halaman dibuka, file dibaca ulang dari disk tanpa login dan tanpa upload. */
-const LN = { handle: null };
-function odStatus(msg, kind){ const e = $('odStatus'); e.textContent = msg; e.className = 'status' + (kind ? ' ' + kind : ''); }
-
+/* ---------- Sambung ke file di laptop (File System Access API, Chrome atau Edge di komputer) ---------- */
+const lkStatus = (msg, kind) => { const e = $('lkStatus'); e.textContent = msg; e.className = 'status' + (kind ? ' ' + kind : ''); };
 function idb(){
   return new Promise((res, rej) => {
     const r = indexedDB.open('csreport', 1);
@@ -578,75 +579,55 @@ function idb(){
 }
 async function idbGet(k){ const db = await idb(); return new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); }
 async function idbSet(k, v){ const db = await idb(); return new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); }
-async function idbDel(k){ const db = await idb(); return new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').delete(k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); }
 
-async function lnRead(askPermission){
-  const h = LN.handle;
-  if (!h) return false;
+let lkHandle = null;
+async function lkRead(interactive){
+  if (!lkHandle) return false;
   try {
-    let perm = await h.queryPermission({mode: 'read'});
+    let perm = await lkHandle.queryPermission({mode: 'read'});
     if (perm !== 'granted'){
-      if (!askPermission){ odStatus('File ' + h.name + ' sudah dipilih. Ketuk Muat ulang untuk izinkan membaca lagi.', ''); return false; }
-      perm = await h.requestPermission({mode: 'read'});
+      if (!interactive){ lkStatus('Ketuk "Muat ulang file" untuk mengizinkan akses ke ' + lkHandle.name + '.', ''); $('lkRefresh').hidden = false; return false; }
+      perm = await lkHandle.requestPermission({mode: 'read'});
+      if (perm !== 'granted'){ lkStatus('Izin tidak diberikan. Ketuk Muat ulang file dan pilih Izinkan.', 'err'); return false; }
     }
-    if (perm !== 'granted'){ odStatus('Izin membaca file ditolak. Ketuk Muat ulang lalu pilih Izinkan.', 'err'); return false; }
-    const f = await h.getFile();
-    const buf = await f.arrayBuffer();
-    const info = applyWorkbook(buf, 'Laptop: ' + h.name, false, true);
-    if (info){
-      const jam = new Date().toLocaleTimeString('id-ID', {hour: '2-digit', minute: '2-digit'});
-      odStatus('Terhubung. ' + h.name + ' dibaca pukul ' + jam + ' (terakhir diubah ' + new Date(f.lastModified).toLocaleString('id-ID', {day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit'}) + ').', 'ok');
-      setStatus('', '');
-      return true;
-    }
+    const file = await lkHandle.getFile();
+    const buf = await file.arrayBuffer();
+    const info = applyWorkbook(buf, lkHandle.name, false, true);
+    if (!info) return false;
+    const jam = new Date().toLocaleTimeString('id-ID', {hour: '2-digit', minute: '2-digit'});
+    lkStatus('Terhubung ke ' + lkHandle.name + '. Data dibaca pukul ' + jam + '.', 'ok');
+    setStatus('', '');
+    $('lkRefresh').hidden = false;
+    return true;
   } catch(e) {
-    odStatus('File tidak bisa dibaca: ' + (e && e.message ? e.message : e) + '. Kalau file dipindah atau dihapus, pilih ulang.', 'err');
-  }
-  return false;
-}
-
-async function lnPick(){
-  try {
-    const [h] = await window.showOpenFilePicker({
-      types: [{description: 'File Excel', accept: {'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx', '.xlsm'], 'application/vnd.ms-excel': ['.xls'], 'text/csv': ['.csv']}}],
-      multiple: false
-    });
-    LN.handle = h;
-    try { await idbSet('handle', h); } catch(e) {}
-    $('lnRefresh').hidden = false; $('lnForget').hidden = false;
-    $('lnPick').textContent = 'Ganti file';
-    await lnRead(true);
-  } catch(e) {
-    if (e && e.name === 'AbortError') return;
-    odStatus('Tidak bisa membuka pemilih file: ' + (e && e.message ? e.message : e) + '. Kalau halaman ini dibuka di dalam frame, buka langsung di tab sendiri.', 'err');
+    lkStatus('File tidak bisa dibaca: ' + (e && e.message ? e.message : e) + '. Kalau file sedang dipindah atau dihapus, pilih ulang.', 'err');
+    $('lkRefresh').hidden = false;
+    return false;
   }
 }
-
-async function odInit(){
-  /* Di HP/tablet atau browser tanpa dukungan, kotak ini disembunyikan; tinggal satu pilihan: File Excel di bawah. */
-  if (!window.showOpenFilePicker || window.matchMedia('(pointer: coarse)').matches){
-    $('odBox').hidden = true;
+async function lkInit(){
+  if (!window.showOpenFilePicker){
+    $('lkBox').hidden = false;
+    $('lkPick').hidden = true;
+    lkStatus('Sambungan otomatis hanya jalan di Chrome atau Edge di laptop. Di HP, pakai upload file di bawah.', '');
     return;
   }
-  $('odBox').hidden = false;
-  try { LN.handle = await idbGet('handle') || null; } catch(e) { LN.handle = null; }
-  if (LN.handle){
-    $('lnRefresh').hidden = false; $('lnForget').hidden = false;
-    $('lnPick').textContent = 'Ganti file';
-    const ok = await lnRead(false);
-    if (!ok && !$('odStatus').textContent) odStatus('File ' + LN.handle.name + ' sudah dipilih. Ketuk Muat ulang.', '');
-  } else {
-    odStatus('Belum ada file dipilih.', '');
-  }
+  $('lkBox').hidden = false;
+  try { lkHandle = await idbGet('excelHandle'); } catch(e) { lkHandle = null; }
+  if (lkHandle) await lkRead(false);
+  else lkStatus('Belum ada file. Pilih file Excel dari folder OneDrive di laptop (sekali saja).', '');
 }
-$('lnPick').addEventListener('click', lnPick);
-$('lnRefresh').addEventListener('click', () => lnRead(true));
-$('lnForget').addEventListener('click', async () => {
-  LN.handle = null;
-  try { await idbDel('handle'); } catch(e) {}
-  $('lnRefresh').hidden = true; $('lnForget').hidden = true; $('lnPick').textContent = 'Pilih file Excel di laptop';
-  odStatus('File dilepas.', '');
+$('lkPick').addEventListener('click', async () => {
+  try {
+    const [h] = await window.showOpenFilePicker({types: [{description: 'Excel', accept: {'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': ['.xlsx', '.xlsm']}}], multiple: false});
+    lkHandle = h;
+    try { await idbSet('excelHandle', h); } catch(e) { lkStatus('File dipilih, tapi tidak bisa diingat untuk lain kali.', 'err'); }
+    await lkRead(true);
+  } catch(e) {
+    if (e && e.name !== 'AbortError') lkStatus('Tidak bisa membuka pemilih file: ' + (e.message || e), 'err');
+  }
 });
+$('lkRefresh').addEventListener('click', () => lkRead(true));
 
 const savedData = loadSaved();
 if (savedData){
@@ -661,5 +642,5 @@ if (savedData){
 }
 els.date.value = toISO(defaultDate(currentSheet().records));
 render();
-odInit();
+lkInit();
 </script>
